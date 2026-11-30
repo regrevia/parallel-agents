@@ -2,8 +2,8 @@
 name: parallel-agents
 description: 让多个 agent 在同一个仓库里并行开发不同模块，且误改同一模块时不报错、不返工。用 git worktree 隔离工作区、真实三方合并预检决定路径交叠要不要拦（claim/guard）、rerere + mergiraf 语法级合并 + 串行落地队列（land）把它收敛回一条主干。当用户说「多个 agent 并行」「开几个 agent 一起改这个项目」「worktree 协作」「避免并行改动互相踩」「agent 分工开发」时使用。
 metadata:
-  version: "11"
-  verified: "2026-11-30 · smoke-test.sh exit=0（34 段全绿，含基线已走的写前拦截、停在变基里的状态识别、老 git 两臂、落地排队可见性、共改提示、崩溃残留锁抢占与超时说明）；拷到 /tmp 下 env -i 空环境重跑三段：把 homebrew 也移出 PATH 那一臂 34 段全绿但 doctor 一段 rc=1 并 WARN mergiraf（mergiraf 不在 PATH），把 homebrew 放回 PATH 那一臂 34 段全绿、rc 序列与本机逐位一致＋ merge-bench.sh 4 样例 2 增益 + rebase 臂 ＋ rework-bench.sh 两臂实测（裸 git 2 次落地冲突全部污染主检出，par 2 次落地冲突 0 污染、另 1 次写前 rc=3 停）；mergiraf 0.20.0 / git 2.54.0 / worktrunk 0.83.0
+  version: "12"
+  verified: "2026-11-30 · smoke-test.sh exit=0（34 段全绿，每条都带期望值，实测不符即 exit 1；负控已验证：把一处期望改成 9 会让脚本 exit 1 并指名哪条——含基线已走的写前拦截、停在变基里的状态识别、老 git 两臂、落地排队可见性、共改提示、崩溃残留锁抢占与超时说明）；拷到 /tmp 下 env -i 空环境重跑三段：把 homebrew 也移出 PATH 那一臂 34 段全绿但 doctor 一段 rc=1 并 WARN mergiraf（mergiraf 不在 PATH），把 homebrew 放回 PATH 那一臂 34 段全绿、rc 序列与本机逐位一致＋ merge-bench.sh 4 样例 2 增益 + rebase 臂 ＋ rework-bench.sh 两臂实测（裸 git 2 次落地冲突全部污染主检出，par 2 次落地冲突 0 污染、另 1 次写前 rc=3 停）；mergiraf 0.20.0 / git 2.54.0 / worktrunk 0.83.0
 ---
 
 # 并行 agent：租约 + worktree + 串行落地
@@ -212,7 +212,7 @@ cd "$R" && par land auth --test "pnpm test"
 bash ~/.agents/skills/parallel-agents/scripts/smoke-test.sh
 ```
 
-期望：共享放行 rc=0、同行真冲突 `claim` rc=1 / `guard` rc=3、基线已走时的写前拦截 rc=3、`sync` 冲突 rc=4、两次 `land` rc=0、`land.lock` 已释放、末态主检出 0 个改动、落地失败停在变基里时 `guard` rc=3 并说明状态、老 git 上 `land` 只提示跳过不误报冲突、rerere 跑完 `rr-cache 条目: 1`（期望 ≥1）且解完 `冲突标记数: 0`、排队时只打一行提示且 `par status`/`par list` 都能看到在等谁、放行后登记清空且 `land.lock` 已释放。34 段全绿，`par doctor` 无 WARN；另有「共改提示」一段：两个文件一起改过两次后，`par who` 在无人认领时会点出伙伴文件并标出它的持有者，单独改过的文件不刷。还有两段讲崩溃残留：被 `kill -9` 的落地进程留下的锁超过 900s 会被下一个 `par land` 抢过来接着落地（`rc=0`，不是干等超时），而 `--wait` 短于这个阈值时必须把「已等多久、对方持锁多久、多久后会被回收、重试即可」说全并且 `rc=1`、不留下自己的排队登记；`par gc` 顺手清掉过期的排队登记，`par status` 不回显已死的排队者。
+期望：共享放行 rc=0、同行真冲突 `claim` rc=1 / `guard` rc=3、基线已走时的写前拦截 rc=3、`sync` 冲突 rc=4、两次 `land` rc=0、`land.lock` 已释放、末态主检出 0 个改动、落地失败停在变基里时 `guard` rc=3 并说明状态、老 git 上 `land` 只提示跳过不误报冲突、rerere 跑完 `rr-cache 条目: 1`（期望 ≥1）且解完 `冲突标记数: 0`、排队时只打一行提示且 `par status`/`par list` 都能看到在等谁、放行后登记清空且 `land.lock` 已释放。34 段全绿，`par doctor` 无 WARN；另有「共改提示」一段：两个文件一起改过两次后，`par who` 在无人认领时会点出伙伴文件并标出它的持有者，单独改过的文件不刷。还有两段讲崩溃残留：被 `kill -9` 的落地进程留下的锁超过 900s 会被下一个 `par land` 抢过来接着落地（`rc=0`，不是干等超时），而 `--wait` 短于这个阈值时必须把「已等多久、对方持锁多久、多久后会被回收、重试即可」说全并且 `rc=1`、不留下自己的排队登记；`par gc` 顺手清掉过期的排队登记，`par status` 不回显已死的排队者。`par who` 不带路径时给用法，不再打印「无人认领：undefined」。
 
 老 git 那一臂要两种结果都看到：shim 让 `merge-tree --write-tree` 报 `unknown option` 时 `land` rc=0（跳过预检、真合并照走），不报错；同一条 shim 下如果真实内容确实交叠，则 rc=4 且主检出已还原——这两种情况合起来才算"版本降级不误判"，只验一半会把"跳过预检"误当成"永远不冲突"。
 

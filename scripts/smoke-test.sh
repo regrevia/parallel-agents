@@ -6,6 +6,16 @@ if [ "${GIT_CONFIG_COUNT:-0}" != "0" ] && [ -z "${GIT_CONFIG_KEY_0:-}" ]; then
   unset GIT_CONFIG_COUNT
   for v in $(env | grep -o '^GIT_CONFIG_VALUE_[0-9]*'); do unset "$v"; done
 fi
+# 断言：只 print 不算测试。期望与实测不等就记一笔，末尾统一 exit 1。
+_FAILED=0
+eq() { # eq <名称> <实测> <期望>
+  if [ "$2" = "$3" ]; then echo "$1: $2（期望$3）"
+  else echo "FAIL $1: 实测 [$2]，期望 [$3]"; _FAILED=$((_FAILED + 1)); fi
+}
+has() { # has <名称> <文本> <子串> <期望行数>
+  _n=$(printf '%s' "$2" | grep -c -- "$3" || true); eq "$1" "${_n:-0}" "$4"
+}
+
 # 脚本自带路径：不写死本机绝对路径，装到任何目录都能跑
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PAR="${PAR:-$HERE/par.mjs}"
@@ -192,10 +202,11 @@ cd "$R/.agents/worktrees/mod-k" && printf 'a2\n' > app/pair-a.ts && printf 'b2\n
 cd "$R/.agents/worktrees/mod-k" && printf 'z\n' > app/lonely.ts && git add -A && git commit -qm "k: 单独的文件"
 cd "$R/.agents/worktrees/mod-k" && "$NODE" "$PAR" claim app/pair-b.ts --as agent-k >/dev/null
 _w=$(cd "$R/.agents/worktrees/mod-k" && "$NODE" "$PAR" who app/pair-a.ts 2>&1)
-echo "共改块: $(echo "$_w" | grep -c '共改') 行（期望1）"
-echo "盯到的伙伴: $(echo "$_w" | grep -c 'pair-b.ts') 行（期望1，pair-a 的共改伙伴）"
-echo "标了持有者: $(echo "$_w" | grep -c 'agent-k') 行（期望2：伙伴行 + 收尾行）"
-echo "无关文件不刷: $(cd "$R/.agents/worktrees/mod-k" && "$NODE" "$PAR" who app/lonely.ts 2>&1 | grep -c '共改') 行（期望0）"
+has "共改块" "$_w" '共改' 1
+has "盯到的伙伴" "$_w" 'pair-b.ts' 1
+has "标了持有者" "$_w" 'agent-k' 2
+has "无关文件不刷" "$(cd "$R/.agents/worktrees/mod-k" && "$NODE" "$PAR" who app/lonely.ts 2>&1)" '共改' 0
+has "缺路径直接说用法" "$(cd "$R/.agents/worktrees/mod-k" && "$NODE" "$PAR" who 2>&1)" '用法' 1
 
 echo "### 崩溃残留不装死：留下的落地锁会被抢回来，排队登记不会永远挂着"
 cd "$R" && "$NODE" "$PAR" new mod-l --from "$INIT" --as agent-l >/dev/null
@@ -207,9 +218,9 @@ cd "$R" && { "$NODE" "$PAR" land mod-l --test "true" --as agent-l >/tmp/par-l.lo
 _bg=$!
 for _i in $(seq 40); do grep -q '^land rc=' /tmp/par-l.log 2>/dev/null && break; sleep 1; done
 wait "$_bg"
-echo "残留锁被抢过来接着落地: $(grep -c '已合并' /tmp/par-l.log) 行（期望1）"
-echo "$(tail -1 /tmp/par-l.log)（期望0：抢过来落地，不是超时退出）"
-echo "抢完锁已释放: $([ -e "$R/.git/par/land.lock" ] && echo 残留 || echo 已释放)"
+has "残留锁被抢过来接着落地" "$(cat /tmp/par-l.log)" '已合并' 1
+eq "抢过来落地而不是超时退出" "$(grep -c '^land rc=0$' /tmp/par-l.log || true)" 1
+eq "抢完锁已释放" "$([ -e "$R/.git/par/land.lock" ] && echo 残留 || echo 已释放)" 已释放
 
 echo "### 等不到就说清楚：超时提示要给占了多久、什么时候会被抢、下一步做什么"
 cd "$R" && "$NODE" "$PAR" new mod-m --from "$INIT" --as agent-m >/dev/null
@@ -217,20 +228,27 @@ cd "$R/.agents/worktrees/mod-m" && printf 'm\n' > app/m.ts && git add -A && git 
 mkdir -p "$R/.git/par/land.lock"
 printf '{"owner":"agent-slow","ts":%s,"pid":1}\n' "$(( $(date +%s) * 1000 ))" > "$R/.git/par/land.lock/owner.json"
 cd "$R" && _m=$("$NODE" "$PAR" land mod-m --test "true" --wait 6 --as agent-m 2>&1); _mrc=$?
-echo "报了等了多久: $(echo "$_m" | grep -c '已等') 行（期望1）"
-echo "报了对方持锁多久: $(echo "$_m" | grep -c '它持锁') 行（期望1）"
-echo "报了兜底阈值: $(echo "$_m" | grep -c '900s 会被当成崩溃残留') 行（期望1）"
-echo "超时 rc=${_mrc}（期望1，不是假绿 0）"
-echo "超时后没留下自己的排队登记: $(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ') 个（期望0）"
+has "报了等了多久" "$_m" '已等' 1
+has "报了对方持锁多久" "$_m" '它持锁' 1
+has "报了兜底阈值" "$_m" '900s 会被当成崩溃残留' 1
+eq "超时 rc（不能假绿 0）" "${_mrc}" 1
+eq "超时后没留下自己的排队登记" "$(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ')" 0
 rm -rf "$R/.git/par/land.lock"
 
 echo "### 排队的死人也算死人：gc 顺手清掉过期的排队登记"
 mkdir -p "$R/.git/par/land.waiting"
 printf '{"owner":"agent-phantom","ts":%s,"pid":1}\n' "$(( ($(date +%s) - 1200) * 1000 ))" > "$R/.git/par/land.waiting/phantom.json"
-echo "gc 前登记数: $(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ') 个（期望1）"
-echo "status 不回显过期登记: $(cd "$R" && "$NODE" "$PAR" status | grep -c 'agent-phantom') 行（期望0：死人不上队列）"
+eq "gc 前登记数" "$(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ')" 1
+eq "status 不回显过期登记（死人不上队列）" "$(cd "$R" && "$NODE" "$PAR" status | grep -c 'agent-phantom' || true)" 0
 _gc=$(cd "$R" && "$NODE" "$PAR" gc 2>&1)
-echo "gc 报出清掉谁: $(echo "$_gc" | grep -c '清理过期排队登记 agent-phantom') 行（期望1）"
-echo "gc 后登记数: $(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ') 个（期望0）"
-echo "过期阈值只有一处来源: $(grep -c '900_000' "$PAR") 处（期望1：常量本身，其余全走 STALE_LAND_MS）"
-echo "默认等待不短于过期阈值: $(grep -c "arg('wait', Math.ceil(STALE_LAND_MS / 1000)" "$PAR") 处（期望1：否则持锁进程刚死时会自己先超时）"
+has "gc 报出清掉谁" "$_gc" '清理过期排队登记 agent-phantom' 1
+eq "gc 后登记数" "$(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l | tr -d ' ')" 0
+eq "过期阈值只有一处来源" "$(grep -c '900_000' "$PAR" || true)" 1
+eq "默认等待不短于过期阈值" "$(grep -c "arg('wait', Math.ceil(STALE_LAND_MS / 1000)" "$PAR" || true)" 1
+
+echo
+if [ "$_FAILED" -ne 0 ]; then
+  echo "FAILED ${_FAILED} 项断言"
+  exit 1
+fi
+echo "全部断言通过"

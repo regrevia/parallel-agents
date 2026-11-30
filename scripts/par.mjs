@@ -508,6 +508,7 @@ function coChange(target) {
 }
 
 function cmdWho(target) {
+  if (!target) throw new Error('用法：par who <path> --as A')
   const hits = claimEntries().filter(c => matches(c.glob, target))
   const expired = hit => now() - hit.ts > hit.ttl * 1000
   if (!hits.length) console.log(`无人认领：${target}`)
