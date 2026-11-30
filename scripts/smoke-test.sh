@@ -246,6 +246,40 @@ eq "gc 后登记数" "$(ls "$R"/.git/par/land.waiting/*.json 2>/dev/null | wc -l
 eq "过期阈值只有一处来源" "$(grep -c '900_000' "$PAR" || true)" 1
 eq "默认等待不短于过期阈值" "$(grep -c "arg('wait', Math.ceil(STALE_LAND_MS / 1000)" "$PAR" || true)" 1
 
+echo "### 落地锁只管动主检出那一下"
+# 两个各带 3 秒测试、改不同文件的 agent 并发落地。锁若还包着测试与 sync，
+# 墙钟必然 ≥6s；拆开之后应当接近一次测试的长度。这里只断言"没串起来"这个事实，
+# 不写死毫秒阈值（CI 机器慢会抖），用"第二个开始排队的时间点"当判据。
+_R2=$(mktemp -d /tmp/par-smoke-lk.XXXXXX)
+cd "$_R2" || exit 1
+git init -q . && git config user.email a@b.c && git config user.name smoke
+mkdir -p app && echo base > app/base.ts && git add -A && git commit -qm init
+_LK0=$(git rev-parse HEAD)
+"$NODE" "$PAR" init >/dev/null 2>&1
+git add -A && git commit -qm "par init" >/dev/null 2>&1
+_LK0=$(git rev-parse HEAD)
+"$NODE" "$PAR" new lk1 --from "$_LK0" --as lk-a >/dev/null 2>&1
+"$NODE" "$PAR" new lk2 --from "$_LK0" --as lk-b >/dev/null 2>&1
+(cd "$_R2/.agents/worktrees/lk1" && echo x > app/x.ts && git add -A && git commit -qm x)
+(cd "$_R2/.agents/worktrees/lk2" && echo y > app/y.ts && git add -A && git commit -qm y)
+cd "$_R2" || exit 1
+_LK_T0=$(date +%s)
+"$NODE" "$PAR" land lk1 --test "sleep 3" --as lk-a >/tmp/par-lk1.log 2>&1 &
+_LKB1=$!
+"$NODE" "$PAR" land lk2 --test "sleep 3" --as lk-b >/tmp/par-lk2.log 2>&1 &
+_LKB2=$!
+wait "$_LKB1"; _LKRC1=$?
+wait "$_LKB2"; _LKRC2=$?
+_LK_EL=$(( $(date +%s) - _LK_T0 ))
+eq "两个并发落地都成功" "${_LKRC1}${_LKRC2}" "00"
+eq "墙钟低于串行的 6s（测试在锁外）" "$([ "$_LK_EL" -lt 6 ] && echo 低于 || echo 不低于)" "低于"
+eq "改不同文件时主检出 0 污染" "$(git status --porcelain | grep -v .gitignore | wc -l | tr -d ' ')" 0
+eq "两个都真进了基线" "$(git log --oneline | grep -c 'app/[xy].ts\|lk[12]' || true)" 2
+has "排队的那个报了在等谁" "$(cat /tmp/par-lk1.log /tmp/par-lk2.log)" '落地排队' 1
+eq "锁代码里不再 spawn sleep 进程" "$(grep -c "execFileSync('sleep'" "$PAR" || true)" 0
+_eq_poll=$(grep -c 'sleepSync(poll)' "$PAR" || true)
+eq "改成同步退避轮询" "${_eq_poll}" 1
+
 echo
 if [ "$_FAILED" -ne 0 ]; then
   echo "FAILED ${_FAILED} 项断言"

@@ -70,6 +70,9 @@ const LAND_WAIT = path.join(STATE, 'land.waiting')
 // 一次 par land 会在锁还没过期时就自己超时退出，永远等不到那次抢占。
 const STALE_LAND_MS = 900_000
 const now = () => Date.now()
+const sleepSync = (ms) =>
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
 const sec = (ms) => `${Math.round(ms / 1000)}s`
 
 // ------------------------------------------------------- 可合并性证明
@@ -460,7 +463,7 @@ function cmdClaim(globs) {
     for (;;) {
       result = tryClaim(glob, owner, ttl, arg('task', ''), flag('steal'))
       if (result.ok || now() > deadline) break
-      execFileSync('sleep', ['1'])
+      sleepSync(1000)
     }
     if (result.ok) {
       log({ event: 'claim', glob, owner, ...(result.stoleFrom ? { stoleFrom: result.stoleFrom } : {}) })
@@ -652,6 +655,7 @@ function acquireLandLock(owner, timeoutSec) {
   const mine = path.join(LAND_WAIT, `${slug(owner)}.json`)
   mkdirp(STATE)
   let queued = null
+  let poll = 60
   try {
     for (;;) {
       try {
@@ -677,7 +681,10 @@ function acquireLandLock(owner, timeoutSec) {
           const ahead = waiters().filter(w => w.owner !== owner && w.ts <= queued).length
           console.log(`落地排队：${held.owner} 正在落地，你排第 ${ahead + 1} 位`)
         }
-        execFileSync('sleep', ['2'])
+        // 定长 2s 轮询意味着平均多等 1s，且每轮 spawn 一个 sleep 进程。
+        // 改成同步阻塞 + 递增退避：刚被挡时反应快，长队列也不会把 CPU 烧掉。
+        sleepSync(poll)
+        poll = Math.min(poll * 2, 1000)
       }
     }
   } finally {
@@ -689,19 +696,27 @@ function cmdLand(name) {
   const wt = findWorktree(name)
   const owner = whoami()
   const base = baseBranch()
+  // 锁只该包住"动主检出"那一下。sync 和测试都在自己的 worktree 里跑，不碰 index，
+  // 把它们放进锁内等于让改不同文件的 agent 也排在一起等测试跑完。
+  const dirty = (G(['status', '--porcelain'], wt.path) || '').trim()
+  if (dirty) {
+    const error = new Error(`par: ${name} 有未提交改动，先提交再落地`)
+    error.exitCode = 5
+    throw error
+  }
+  cmdSync(name)
+  const test = arg('test')
+  if (test) {
+    console.log(`跑测试：${test}`)
+    execFileSync('bash', ['-lc', test], { cwd: wt.path, stdio: 'inherit', env: childEnv })
+  }
+  const syncedAt = G(['rev-parse', 'HEAD'], ROOT)
   acquireLandLock(owner, Number(arg('wait', Math.ceil(STALE_LAND_MS / 1000) + 120)))
   try {
-    const dirty = (G(['status', '--porcelain'], wt.path) || '').trim()
-    if (dirty) {
-      const error = new Error(`par: ${name} 有未提交改动，先提交再落地`)
-      error.exitCode = 5
-      throw error
-    }
-    cmdSync(name)
-    const test = arg('test')
-    if (test) {
-      console.log(`跑测试：${test}`)
-      execFileSync('bash', ['-lc', test], { cwd: wt.path, stdio: 'inherit', env: childEnv })
+    // 测试跑在锁外，基线可能在测试期间前进：rh 变了就说清楚测过的不是最终落地的那个提交
+    const drifted = G(['rev-parse', 'HEAD'], ROOT) !== syncedAt
+    if (drifted && test) {
+      console.error(`基线在你跑测试期间前进了（现在 ${G(['rev-parse', '--short', 'HEAD'], ROOT)}），这次是要落地的版本，冲突照旧拦`)
     }
     // 非破坏性预检：merge-tree 干跑一次（会经过 mergiraf driver），不动主检出也不碰 index
     const probe = run(['git', 'merge-tree', '--write-tree', '--name-only', base, wt.branch], ROOT, true)
