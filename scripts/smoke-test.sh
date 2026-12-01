@@ -307,6 +307,33 @@ eq "行数没被优化掉" "$(printf '%s' "$_RP_OUT" | grep -c 'par/rp' || true)
 eq "领先数还在" "$(printf '%s' "$_RP_OUT" | grep -c '+1/-0' || true)" 2
 cd "$R" || exit 1
 
+echo "### 别人改着同一处、只是没认领，写之前就得点名"
+# 认领是自愿的，所以「没人认领」不等于「没人改」。两个都不认领、各改同一行，
+# guard 若只看认领文件就会一路放行，直到变基中间才炸——那时已经写完。
+_G1=$(mktemp -d /tmp/par-smoke-gl.XXXXXX)
+cd "$_G1" || exit 1
+git init -q -b main >/dev/null 2>&1
+git config user.email a@b.c; git config user.name t
+mkdir -p app && printf 'l1\nl2\nl3\nl4\nl5\n' > app/g.ts
+git add -A && git commit -qm seed
+"$NODE" "$PAR" init >/dev/null 2>&1; git add -A && git commit -qm "par init"
+_G_INIT=$(git rev-parse HEAD)
+"$NODE" "$PAR" new ga --from "$_G_INIT" --as agA >/dev/null 2>&1
+"$NODE" "$PAR" new gb --from "$_G_INIT" --as agB >/dev/null 2>&1
+_GA="$_G1/.agents/worktrees/ga"; _GB="$_G1/.agents/worktrees/gb"
+( cd "$_GA" && sed -i.bak 's/^l1$/A1/' app/g.ts && rm -f app/g.ts.bak
+  git add -A && git commit -qm A1 ) >/dev/null 2>&1
+_G_COM=$( cd "$_GB" && "$NODE" "$PAR" guard app/g.ts --as agB 2>&1 ); _G_RC=$?
+eq "已提交未认领也点名" "$(printf '%s' "$_G_COM" | grep -c 'agA' || true)" 1
+eq "不拦人：rc 仍是 0" "$_G_RC" 0
+( cd "$_GA" && git reset -q --hard HEAD~1 && sed -i.bak 's/^l1$/A2/' app/g.ts && rm -f app/g.ts.bak ) >/dev/null 2>&1
+_G_DIRTY=$( cd "$_GB" && "$NODE" "$PAR" guard app/g.ts --as agB 2>&1 )
+eq "脏工作区未认领也点名" "$(printf '%s' "$_G_DIRTY" | grep -c 'agA' || true)" 1
+_G_FREE=$( cd "$_GB" && "$NODE" "$PAR" guard app/other.ts --as agB 2>&1 )
+eq "没人碰的文件不点名" "$(printf '%s' "$_G_FREE" | grep -c 'agA' || true)" 0
+eq "干净文件照样 OK" "$(printf '%s' "$_G_FREE" | grep -c '^OK' || true)" 1
+cd "$R" || exit 1
+
 echo
 if [ "$_FAILED" -ne 0 ]; then
   echo "FAILED ${_FAILED} 项断言"

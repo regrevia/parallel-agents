@@ -220,11 +220,12 @@ const matches = (claimed, target) => {
   return target.startsWith(claimed.endsWith('/') ? claimed : `${claimed}/`)
 }
 
-// agent → 它的 worktree 路径（主检出恒在 ROOT），供内容级比对定位内容
-function rootOfAgent(agent) {
-  const lease = leases().find(l => l.agent === agent)
+// agent → 它的 worktree 路径（主检出恒在 ROOT），供内容级比对定位内容。
+// index 可传 { leases, wts } 复用一次扫描：批量问同一批 agent 时别再各自重扫（各含一次 git）。
+function rootOfAgent(agent, index) {
+  const lease = (index?.leases ?? leases()).find(l => l.agent === agent)
   if (!lease) return ROOT
-  const wt = worktreeMap().find(w => w.path === lease.dir || path.basename(w.path) === lease.name)
+  const wt = (index?.wts ?? worktreeMap()).find(w => w.path === lease.dir || path.basename(w.path) === lease.name)
   return wt?.path ?? ROOT
 }
 
@@ -594,6 +595,36 @@ const rebaseInProgress = (root) => {
   return null
 }
 
+// 认领只覆盖「有人声明过」的路径。两个人都不认领、各自改同一处，guard 会一路放行，
+// 直到落地时才在变基中间炸——那时已经写完，返工代价最大。
+// 但「写之前」还看不到自己要写的内容，判不了行级交叠，所以这里只报事实不判死：
+// 谁的分支从基线岔开、且动过这个文件（脏工作区也算），就点名。判死留给 staleOverlap。
+function inFlightEditors(root, file) {
+  if (!root) return []
+  const base = baseBranch()
+  const branches = new Set((G(['for-each-ref', '--format=%(refname:short)', 'refs/heads/par/'], ROOT, true) || '').split('\n'))
+  const dirs = leases()
+    .filter(l => l.dir && fs.existsSync(l.dir) && path.resolve(l.dir) !== path.resolve(root))
+    .map(l => ({ agent: l.agent, dir: l.dir, branch: `par/${l.name}` }))
+    .filter(w => branches.has(w.branch))
+  if (!dirs.length) return []
+  // 一次 git 问完所有人：「谁动过这个文件」。提交部分按分支，脏工作区按目录补两问。
+  const touched = new Map()
+  const committed = (G(['log', '--name-only', '--pretty=format:@@%S', ...dirs.map(w => w.branch), '--not', base], ROOT, true) || '').split('\n')
+  let cur = ''
+  for (const line of committed) {
+    if (line.startsWith('@@')) { cur = line.slice(2).trim(); continue }
+    if (!line.trim() || line.trim() !== file) continue
+    const owner = dirs.find(w => w.branch === cur)
+    if (owner) touched.set(owner.agent, true)
+  }
+  for (const w of dirs) {
+    if (touched.has(w.agent)) continue
+    if (G(['diff', '--quiet', 'HEAD', '--', file], w.dir, true) === null) touched.set(w.agent, true)
+  }
+  return [...touched.keys()]
+}
+
 function cmdGuard(target) {
   if (!target) throw new Error('用法：par guard <path> --as A')
   const owner = whoami()
@@ -606,9 +637,11 @@ function cmdGuard(target) {
     console.error(`解冲突后：git rebase --continue；放弃：git rebase --abort`)
     process.exit(3)
   }
-  const hits = claimEntries()
-    .filter(c => matches(c.glob, target) && c.owner !== owner && now() - c.ts <= c.ttl * 1000)
-    .map(c => ({ ...c, verdict: realMerge({ root: rootOfAgent(owner) }, { root: rootOfAgent(c.owner) }) }))
+  const live = claimEntries().filter(c => matches(c.glob, target) && c.owner !== owner && now() - c.ts <= c.ttl * 1000)
+  // 共享租约下同一 glob 有多个持有者，每个都要定位到对方的 worktree；有活认领才扫一遍复用，
+  // 没有认领的常见路径不该为这个多付两次 git。
+  const index = live.length ? { leases: leases(), wts: worktreeMap() } : null
+  const hits = live.map(c => ({ ...c, verdict: realMerge({ root }, { root: rootOfAgent(c.owner, index) }) }))
   const blocking = hits.filter(c => !c.verdict.ok)
   if (!blocking.length) {
     // 没有活着的认领也可能是真交叠：对方已经 land 完、租约清了，基线里却有他改的这一行
@@ -621,7 +654,11 @@ function cmdGuard(target) {
       process.exit(3)
     }
     const shared = hits.filter(c => c.verdict.reason === 'mergeable')
-    console.log(`OK  ${target}${shared.length ? `（与 ${shared.map(c => c.owner).join(', ')} 共享：内容可合，landing 自动收敛）` : ''}`)
+    const flying = inFlightEditors(root, target).filter(a => !hits.some(c => c.owner === a))
+    const notes = []
+    if (shared.length) notes.push(`与 ${shared.map(c => c.owner).join(', ')} 共享：内容可合，landing 自动收敛`)
+    if (flying.length) notes.push(`${flying.join(', ')} 也在改这个文件、未认领；谁先落地决定谁解冲突`)
+    console.log(`OK  ${target}${notes.length ? `（${notes.join('；')}）` : ''}`)
     return
   }
   const first = blocking[0]
