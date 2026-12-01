@@ -360,6 +360,8 @@ function releaseClaim(glob, owner) {
 
 function cmdInit() {
   mkdirp(CLAIMS); mkdirp(LEASES)
+  const configFiles = ['.gitignore', ...(hasMiraraf() ? ['.gitattributes'] : [])]
+  const cleanFiles = configFiles.filter(file => !G(['status', '--porcelain', '--', file], ROOT))
   const ignores = ['.agents/worktrees/', '.agents/par/']
   const gi = path.join(ROOT, '.gitignore')
   const current = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : ''
@@ -378,19 +380,24 @@ function cmdInit() {
     G(['config', 'merge.mergiraf.driver', 'mergiraf merge --git %O %A %B -s %S -x %X -y %Y -p %P'], ROOT)
     const attrs = path.join(ROOT, '.gitattributes')
     const text = fs.existsSync(attrs) ? fs.readFileSync(attrs, 'utf8') : ''
-    if (!text.includes('merge=mergiraf')) {
-      fs.writeFileSync(attrs, `${text}${text && !text.endsWith('\n') ? '\n' : ''}*.{ts,tsx,js,jsx,json,css,scss,html,py,go,rs,java,kt,md,yaml,yml,toml,c,cpp,h} merge=mergiraf\n`)
+    const extensions = 'ts,tsx,js,jsx,json,css,scss,html,py,go,rs,java,kt,md,yaml,yml,toml,c,cpp,h'
+    const legacy = `*.{${extensions}} merge=mergiraf`
+    const rules = extensions.split(',').map(ext => `*.${ext} merge=mergiraf`).join('\n')
+    if (text.split('\n').includes(legacy)) {
+      fs.writeFileSync(attrs, text.split('\n').map(line => line === legacy ? rules : line).join('\n'))
+    } else if (!text.includes('merge=mergiraf')) {
+      fs.writeFileSync(attrs, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${rules}\n`)
     }
   }
-  // 这两个文件必须进版本库：worktree 是从提交里 checkout 的，没提交的 .gitattributes 等于没配
-  const tracked = ['gitignore', 'gitattributes']
-    .map(ext => ({ file: path.join(ROOT, `.${ext}`), rel: `.${ext}` }))
-    .filter(({ rel }) => (G(['ls-files', '--error-unmatch', rel], ROOT, true) ?? null) === null)
-  if (tracked.length) {
-    G(['add', ...tracked.map(t => t.rel)], ROOT, true)
-    G(['commit', '-q', '-m', 'chore(par): 登记合并驱动与 worktree 忽略规则'], ROOT, true)
-    console.log(`已提交 ${tracked.map(t => t.rel).join(' ')}：worktree 要靠它拿到 mergiraf 驱动`)
+  const changed = configFiles.filter(file => G(['status', '--porcelain', '--', file], ROOT))
+  const generated = changed.filter(file => cleanFiles.includes(file))
+  if (generated.length) {
+    G(['add', '--', ...generated], ROOT)
+    G(['commit', '--only', '-q', '-m', 'chore(par): 登记合并驱动与 worktree 忽略规则', '--', ...generated], ROOT)
+    console.log(`已提交 ${generated.join(' ')}`)
   }
+  const pending = changed.filter(file => !cleanFiles.includes(file))
+  if (pending.length) console.log(`已有本地改动，请检查后自行提交 ${pending.join(' ')}`)
   const prevConfig = readConfig()
   writeJson(path.join(STATE, 'config.json'), {
     base: baseBranch(),
@@ -430,6 +437,9 @@ function cmdNew(name) {
   if (!name) throw new Error('用法：par new <name> [--from ref] [--as AGENT] [--task 文本]')
   const from = arg('from', baseBranch())
   const branch = `par/${name}`
+  if (G(['check-ref-format', `refs/heads/${branch}`], ROOT, true) === null) {
+    throw new Error(`par: 无效的 Git 分支名：${branch}`)
+  }
   const dir = path.join(ROOT, '.agents', 'worktrees', name)
   mkdirp(path.dirname(dir))
   G(['worktree', 'add', '-b', branch, dir, from], ROOT)
@@ -686,7 +696,11 @@ function cmdSync(name) {
     error.exitCode = 4
     throw error
   }
-  if (stashed) G(['stash', 'pop'], wt.path, true)
+  if (stashed && G(['stash', 'pop'], wt.path, true) === null) {
+    const error = new Error(`par: ${name} 已变基，但恢复本地改动失败；请在 ${wt.path} 检查 git status 和 git stash list`)
+    error.exitCode = 4
+    throw error
+  }
   if (G(['rerere', 'status'], wt.path, true)) console.log(`rerere 已复用历史解冲突记录`)
   console.log(`${name} 已变基到 ${base}（${G(['rev-parse', '--short', 'HEAD'], wt.path)}）`)
 }
@@ -748,6 +762,15 @@ function cmdLand(name) {
   const wt = findWorktree(name)
   const owner = whoami()
   const base = baseBranch()
+  const checkTarget = () => {
+    const ref = G(['symbolic-ref', '--quiet', 'HEAD'], ROOT, true)
+    if (ref !== `refs/heads/${base}` || wt.path === ROOT) {
+      const error = new Error(`par: 落地需要主检出位于 ${base}，且源 worktree 与主检出不同`)
+      error.exitCode = 5
+      throw error
+    }
+  }
+  checkTarget()
   // 锁只该包住"动主检出"那一下。sync 和测试都在自己的 worktree 里跑，不碰 index，
   // 把它们放进锁内等于让改不同文件的 agent 也排在一起等测试跑完。
   const dirty = (G(['status', '--porcelain'], wt.path) || '').trim()
@@ -758,17 +781,16 @@ function cmdLand(name) {
   }
   cmdSync(name)
   const test = arg('test')
+  const testedHead = test ? G(['rev-parse', 'HEAD'], wt.path) : null
   if (test) {
     console.log(`跑测试：${test}`)
     execFileSync('bash', ['-lc', test], { cwd: wt.path, stdio: 'inherit', env: childEnv })
   }
-  const syncedAt = G(['rev-parse', 'HEAD'], ROOT)
   acquireLandLock(owner, Number(arg('wait', Math.ceil(STALE_LAND_MS / 1000) + 120)))
   try {
-    // 测试跑在锁外，基线可能在测试期间前进：rh 变了就说清楚测过的不是最终落地的那个提交
-    const drifted = G(['rev-parse', 'HEAD'], ROOT) !== syncedAt
-    if (drifted && test) {
-      console.error(`基线在你跑测试期间前进了（现在 ${G(['rev-parse', '--short', 'HEAD'], ROOT)}），这次是要落地的版本，冲突照旧拦`)
+    checkTarget()
+    if (testedHead && G(['merge-base', '--is-ancestor', 'HEAD', testedHead], ROOT, true) === null) {
+      console.error(`基线已前进，测试通过的提交 ${testedHead.slice(0, 12)} 未包含当前基线；最终组合未经测试，继续执行合并预检`)
     }
     // 非破坏性预检：merge-tree 干跑一次（会经过 mergiraf driver），不动主检出也不碰 index
     const probe = run(['git', 'merge-tree', '--write-tree', '--name-only', base, wt.branch], ROOT, true)
@@ -835,6 +857,28 @@ function cmdConflicts() {
   }
   if (!total) { console.log('没有冲突'); return 0 }
   return 3
+}
+
+// Every linked worktree has its own git dir. Keep handoffs local to that checkout and branch.
+function cmdHandoff(save) {
+  const dir = G(['rev-parse', '--absolute-git-dir'])
+  const branch = G(['symbolic-ref', '--quiet', 'HEAD'], process.cwd(), true)
+  const head = G(['rev-parse', '--verify', 'HEAD'], process.cwd(), true)
+  const file = path.join(dir, 'par-handoff', slug(branch || head || 'unborn') + '.json')
+  if (save) {
+    const note = process.argv.slice(3).join(' ').trim()
+    if (!note) throw new Error('用法：par handoff "目标；进展与验证；下一步"')
+    writeJson(file, { note, head, at: new Date().toISOString() })
+    console.log('已保存当前工作区交接')
+    return
+  }
+  const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
+  if (saved) {
+    console.log(`上次交接（${saved.at}）\n${saved.note}`)
+    if (head !== saved.head) console.log('交接后 HEAD 已变动，请核对后续提交')
+  } else console.log('当前工作区与分支没有交接记录')
+  console.log(G(['status', '--short', '--branch']))
+  if (head) console.log(G(['log', '-1', '--oneline']))
 }
 
 function cmdStatus() {
@@ -986,7 +1030,7 @@ function cmdGc() {
 // ---------------------------------------------------------------- dispatch
 
 const command = process.argv[2]
-const usage = `par init | new <name> [--copy-ignored] | list | claim <glob...> --as A | release <glob...>|--all --as A | who <path> | guard <path> --as A（含基线已走、自己没 sync 的写前拦截） | sync <name> | land <name> [--test CMD]（排队可见） | conflicts | status | gc [--merged] | copy-ignored <name> | doctor`
+const usage = `par init | new <name> [--copy-ignored] | list | claim <glob...> --as A | release <glob...>|--all --as A | who <path> | guard <path> --as A（含基线已走、自己没 sync 的写前拦截） | sync <name> | land <name> [--test CMD]（排队可见） | conflicts | status | handoff "进展与下一步" | resume | gc [--merged] | copy-ignored <name> | doctor`
 try {
   switch (command) {
     case 'init': cmdInit(); break
@@ -999,6 +1043,8 @@ try {
     case 'sync': cmdSync(positional()[0]); break
     case 'land': cmdLand(positional()[0]); break
     case 'conflicts': process.exit(cmdConflicts())
+    case 'handoff': cmdHandoff(true); break
+    case 'resume': cmdHandoff(false); break
     case 'status': cmdStatus(); break
     case 'gc': cmdGc(); break
     case 'copy-ignored': cmdCopyIgnored(positional()[0]); break

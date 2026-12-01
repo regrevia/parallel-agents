@@ -47,7 +47,17 @@ INIT=$(git rev-parse HEAD)
 echo "### doctor（init 前：应报缺项并 exit 1）"; "$NODE" "$PAR" doctor >/dev/null 2>&1; echo "rc=$? (期望1)"
 echo "### init"; "$NODE" "$PAR" init; echo "rc=$?"
 echo "### doctor（init 后：应全绿 exit 0）"; "$NODE" "$PAR" doctor | grep -E '^(WARN)' || echo "无 WARN"; echo "doctor rc=${PIPESTATUS[0]}（期望0）"
+"$NODE" "$PAR" new bad..ref >/dev/null 2>&1
+eq "拒绝 Git 无效分支名" "$([ "$?" -ne 0 ] && echo 拒绝)" 拒绝
 echo "### new"; "$NODE" "$PAR" new mod-a --as agent-a --task auth; "$NODE" "$PAR" new mod-b --as agent-b --task pay
+if command -v mergiraf >/dev/null; then
+  eq "新 worktree 的 TS 文件启用语法合并" "$(git -C "$R/.agents/worktrees/mod-a" check-attr merge -- app/feature.ts)" "app/feature.ts: merge: mergiraf"
+fi
+(cd "$R/.agents/worktrees/mod-a" && "$NODE" "$PAR" handoff "下一步：复查 auth") || exit 1
+_recovered=$(cd "$R/.agents/worktrees/mod-a/app" && "$NODE" "$PAR" resume)
+has "另一个进程能恢复交接" "$_recovered" "下一步：复查 auth" 1
+_other=$(cd "$R/.agents/worktrees/mod-b" && "$NODE" "$PAR" resume)
+has "相邻 worktree 隔离交接" "$_other" "下一步：复查 auth" 0
 echo "### claim app/ by a"; "$NODE" "$PAR" claim app/ --as agent-a; echo "rc=$?"
 echo "### b claims app/feature.ts：还没有内容改动，共享租约放行 (expect 0)"; "$NODE" "$PAR" claim app/feature.ts --as agent-b; echo "rc=$?"
 echo "### guard as a（自己是持有者，expect 0）"; "$NODE" "$PAR" guard app/feature.ts --as agent-a; echo "rc=$?"
@@ -332,6 +342,26 @@ eq "脏工作区未认领也点名" "$(printf '%s' "$_G_DIRTY" | grep -c 'agA' |
 _G_FREE=$( cd "$_GB" && "$NODE" "$PAR" guard app/other.ts --as agB 2>&1 )
 eq "没人碰的文件不点名" "$(printf '%s' "$_G_FREE" | grep -c 'agA' || true)" 0
 eq "干净文件照样 OK" "$(printf '%s' "$_G_FREE" | grep -c '^OK' || true)" 1
+echo "### 主检出切走或 detached 时，land 不得合入错误位置"
+(cd "$_GB" && echo gb > gb.txt && git add gb.txt && git commit -qm gb)
+git switch -qc review
+for target in review detached; do
+  if [ "$target" = detached ]; then git switch -q --detach; fi
+  "$NODE" "$PAR" land gb --no-remove >/dev/null 2>&1
+  eq "$target 拒绝落地" "$?" 5
+  eq "$target HEAD 未变" "$(git rev-parse HEAD)" "$_G_INIT"
+  eq "$target 基线未变" "$(git rev-parse main)" "$_G_INIT"
+done
+git switch -q main
+echo upstream > app/g.ts
+git add app/g.ts && git commit -qm upstream
+"$NODE" "$PAR" sync ga >/dev/null 2>&1
+eq "恢复本地改动冲突时 sync 报错" "$?" 4
+eq "冲突文件可定位" "$(git -C "$_GA" diff --name-only --diff-filter=U)" app/g.ts
+export PAR_SMOKE_BASE="$_G1"
+_DRIFT=$("$NODE" "$PAR" land gb --no-remove --test 'git -C "$PAR_SMOKE_BASE" commit -qm during-test --allow-empty' 2>&1)
+eq "基线前进仍按既有策略落地" "$?" 0
+has "提示最终组合未经测试" "$_DRIFT" "最终组合未经测试" 1
 cd "$R" || exit 1
 
 echo

@@ -22,9 +22,9 @@
 ## 安装
 
 ```bash
-mkdir -p ~/.agents/skills && git clone https://github.com/regrevia/parallel-agents ~/.agents/skills/parallel-agents
+mkdir -p ~/.local/bin ~/.agents/skills && git clone https://github.com/regrevia/parallel-agents ~/.agents/skills/parallel-agents
 ln -sfn ~/.agents/skills/parallel-agents/scripts/par.mjs ~/.local/bin/par
-par doctor        # 全 OK 才算装好；WARN 会指出跑哪条修
+command -v par    # 确认 ~/.local/bin 已在 PATH 中
 ```
 
 一个 skill 服务所有 agent：目录在磁盘上只有一份，认领表在 `<git-common-dir>/par/` 也只有一份，不同 harness、不同子 agent 读到的是同一份状态。用 Claude Code 或 Codex 时才需要各加一条软链（`~/.claude/skills/`、`~/.codex/skills/`）；**不要再往 `~/.dsh/skills/` 链一份**，两个都是默认搜索根，同名两份后加载的会盖掉前者。
@@ -34,6 +34,34 @@ par doctor        # 全 OK 才算装好；WARN 会指出跑哪条修
 不写死任何本机路径：`par`, 认领表、worktree 都从当前仓库推出来，`scripts/smoke-test.sh` 自己找 node、临时把 `par` 挂进 PATH。同一份文件拷到别的目录、`env -i` 空环境重跑，37 段全绿；把 homebrew 也移出 PATH 那一臂只有 `doctor` 一段报 rc=1 并 WARN mergiraf（找不到那个二进制），把 homebrew 放回 PATH 就与本机逐位一致（同样 37 段全绿）——所以换机器不用改配置。
 
 装进项目仓库后先跑 `par init`。它会开 `rerere` / `zdiff3` / `rerere.autoupdate`，注册 `merge=mergiraf` 驱动，把 `.agents/worktrees/` 写进 `.gitignore`，并把 `.gitattributes`、`.gitignore` **提交**——worktree 是从提交里 checkout 的，没提交的 `.gitattributes` 等于没配。
+
+### 给主机上的 agent 用
+
+在要开发的项目主检出里运行 `par init` 和 `par doctor`。旧项目重跑 `par init` 会迁移旧版的 mergiraf 属性规则。用 `git check-attr merge -- app/example.ts` 可以核实 TypeScript 文件实际匹配的驱动。
+
+在已加载本技能的 agent 会话中，可以直接发送：
+
+> 使用 parallel-agents，让两个 agent 分别处理 API 和 CLI。先用 par new 创建各自的 worktree，把目录和 agent 名发给对应执行者。每个执行者在自己的目录里 claim，改文件前 guard，完成后提交。回到主检出，用项目实际的测试命令逐个 par land。
+
+`par new` 创建工作区。启动 agent 会话由宿主负责。若 `land --test` 提示最终组合未经测试，请在合并后的基线上再运行项目测试。
+
+### 切换 agent 继续任务
+
+需要跨会话接续时，执行者在当前 worktree 用 `par handoff "目标；已完成和验证结果；下一步"` 保存最新进展。重要结论出现时就更新，以便在额度用尽或服务中断后接手。新 agent 打开同一 worktree、同一分支，运行 `par resume`，结合当前 diff 继续。两个命令都可单独使用，无需 `par init` 或联网。交接存在本机 Git 元数据里，每个 worktree 和分支独立；未保存的对话需要由用户补充。
+
+### 更多宿主
+
+Gemini CLI 和 Pi 可从共享技能目录发现本项目。用 `gemini skills list --all` 查看启用状态；Pi 可在会话中输入 `/skill:parallel-agents`。OpenCode 的兼容搜索路径也包含 `~/.agents/skills`。Kiro 和 Factory Droid 可在各自用户技能目录链接同一份安装：
+
+```bash
+mkdir -p ~/.kiro/skills ~/.factory/skills
+ln -s ~/.agents/skills/parallel-agents ~/.kiro/skills/parallel-agents
+ln -s ~/.agents/skills/parallel-agents ~/.factory/skills/parallel-agents
+```
+
+### 多人 Git 协作
+
+分支命名与合并统一遵循 [共享技能中的协作约定](SKILL.md)。
 
 ## 命令
 
