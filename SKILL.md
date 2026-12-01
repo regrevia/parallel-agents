@@ -2,8 +2,8 @@
 name: parallel-agents
 description: 让多个 agent 在同一个仓库里并行开发不同模块，且误改同一模块时不报错、不返工。用 git worktree 隔离工作区、真实三方合并预检决定路径交叠要不要拦（claim/guard）、rerere + mergiraf 语法级合并 + 串行落地队列（land）把它收敛回一条主干。当用户说「多个 agent 并行」「开几个 agent 一起改这个项目」「worktree 协作」「避免并行改动互相踩」「agent 分工开发」时使用。
 metadata:
-  version: "13"
-  verified: "2026-11-30 · smoke-test.sh exit=0（35 段全绿，每条都带期望值，实测不符即 exit 1；负控已验证：把一处期望改成 9 会让脚本 exit 1 并指名哪条——含基线已走的写前拦截、停在变基里的状态识别、老 git 两臂、落地排队可见性、共改提示、崩溃残留锁抢占与超时说明）；拷到 /tmp 下 env -i 空环境重跑三段：把 homebrew 也移出 PATH 那一臂 35 段全绿但 doctor 一段 rc=1 并 WARN mergiraf（mergiraf 不在 PATH），把 homebrew 放回 PATH 那一臂 35 段全绿、rc 序列与本机逐位一致＋ merge-bench.sh 4 样例 2 增益 + rebase 臂 ＋ rework-bench.sh 两臂实测（裸 git 2 次落地冲突全部污染主检出，par 2 次落地冲突 0 污染、另 1 次写前 rc=3 停）；mergiraf 0.20.0 / git 2.54.0 / worktrunk 0.83.0
+  version: "14"
+  verified: "2026-11-30 · smoke-test.sh exit=0（36 段全绿，每条都带期望值，实测不符即 exit 1；负控已验证：把一处期望改成 9 会让脚本 exit 1 并指名哪条——含基线已走的写前拦截、停在变基里的状态识别、老 git 两臂、落地排队可见性、共改提示、崩溃残留锁抢占与超时说明）；拷到 /tmp 下 env -i 空环境重跑三段：把 homebrew 也移出 PATH 那一臂 36 段全绿但 doctor 一段 rc=1 并 WARN mergiraf（mergiraf 不在 PATH），把 homebrew 放回 PATH 那一臂 36 段全绿、rc 序列与本机逐位一致＋ merge-bench.sh 4 样例 2 增益 + rebase 臂 ＋ rework-bench.sh 两臂实测（裸 git 2 次落地冲突全部污染主检出，par 2 次落地冲突 0 污染、另 1 次写前 rc=3 停）；mergiraf 0.20.0 / git 2.54.0 / worktrunk 0.83.0
 ---
 
 # 并行 agent：租约 + worktree + 串行落地
@@ -49,6 +49,8 @@ par doctor                                  自检：git 版本、mergiraf、rer
 状态在 `<git-common-dir>/par/`：主检出与所有 worktree 共享同一份认领表，不入版本库。
 
 **谁还在干活、在干什么，只看 `par status` 一屏**：落地中是谁、后面排了几个、每个 agent 落在哪个 worktree、领先基线几个提交、认领了哪些路径。它读的是磁盘上的真状态（`land.lock/owner.json`、`land.waiting/*.json`、租约、认领），不是猜。
+
+看状态本身也得便宜，否则累到一定程度就没人看了。`par list` / `par status` 的成本现在是每个 worktree 常数次 git：基线分支一个进程内只解析一次，`ahead/behind` 合成一条 `rev-list --left-right --count`，冲突文件从同一份 `status --porcelain` 里数，不再单独跑 `diff --diff-filter=U`。实测 N=16 时 `par list` 1003ms → 338ms（138 → 38 次 git）、`par status` 440ms → 213ms（53 → 20 次）；N=4 时 350→166ms、630→121ms。输出逐字节不变（拿 `HEAD` 的 `par.mjs` 与新版在同一 fixture 上 diff，四条命令零差异），代价是文件头多了 9 行。
 
 落地是串行的——这是这套设计里唯一故意不并行的一步，因为它要往主检出上合并。但**锁只包住动主检出那一下**：脏检查、`sync`（在 worktree 里变基）、`--test` 都在锁外跑，所以两个改不同文件的 agent 并发落地不会互相等测试跑完。实测两个各带 3 秒测试的落地，拆锁前墙钟 7310ms，拆锁后 3463ms（≈一次测试的长度）；不带测试时 2263ms → 454ms。等待也不再 spawn `sleep` 进程（`sleepSync` + 60ms 起递增退避到 1s）。
 排队被做成**可见**而不是**更快**：被挡住的人在第一次被挡时报一次「在等谁、排第几」，然后安静等，拿到锁时报「轮到你了（排队 Ns）」。没有进度条、没有轮询、没有假心跳——报的是一次状态变化。想并行提高吞吐，就多开 worktree 干活，只把最后一小步排进落地队。
@@ -213,7 +215,7 @@ cd "$R" && par land auth --test "pnpm test"
 bash ~/.agents/skills/parallel-agents/scripts/smoke-test.sh
 ```
 
-期望：共享放行 rc=0、同行真冲突 `claim` rc=1 / `guard` rc=3、基线已走时的写前拦截 rc=3、`sync` 冲突 rc=4、两次 `land` rc=0、`land.lock` 已释放、末态主检出 0 个改动、落地失败停在变基里时 `guard` rc=3 并说明状态、老 git 上 `land` 只提示跳过不误报冲突、rerere 跑完 `rr-cache 条目: 1`（期望 ≥1）且解完 `冲突标记数: 0`、排队时只打一行提示且 `par status`/`par list` 都能看到在等谁、放行后登记清空且 `land.lock` 已释放。35 段全绿，`par doctor` 无 WARN；另有「共改提示」一段：两个文件一起改过两次后，`par who` 在无人认领时会点出伙伴文件并标出它的持有者，单独改过的文件不刷。还有两段讲崩溃残留：被 `kill -9` 的落地进程留下的锁超过 900s 会被下一个 `par land` 抢过来接着落地（`rc=0`，不是干等超时），而 `--wait` 短于这个阈值时必须把「已等多久、对方持锁多久、多久后会被回收、重试即可」说全并且 `rc=1`、不留下自己的排队登记；`par gc` 顺手清掉过期的排队登记，`par status` 不回显已死的排队者。`par who` 不带路径时给用法，不再打印「无人认领：undefined」。最后一段量落地锁的作用域：两个各带 3 秒测试、改不同文件的 agent 并发落地必须都 `rc=0`、墙钟低于串行的 6 秒、主检出 0 污染，并且锁的等待不再 spawn `sleep` 进程（改成 `sleepSync` + 递增退避）。
+期望：共享放行 rc=0、同行真冲突 `claim` rc=1 / `guard` rc=3、基线已走时的写前拦截 rc=3、`sync` 冲突 rc=4、两次 `land` rc=0、`land.lock` 已释放、末态主检出 0 个改动、落地失败停在变基里时 `guard` rc=3 并说明状态、老 git 上 `land` 只提示跳过不误报冲突、rerere 跑完 `rr-cache 条目: 1`（期望 ≥1）且解完 `冲突标记数: 0`、排队时只打一行提示且 `par status`/`par list` 都能看到在等谁、放行后登记清空且 `land.lock` 已释放。36 段全绿，`par doctor` 无 WARN；另有「共改提示」一段：两个文件一起改过两次后，`par who` 在无人认领时会点出伙伴文件并标出它的持有者，单独改过的文件不刷。还有两段讲崩溃残留：被 `kill -9` 的落地进程留下的锁超过 900s 会被下一个 `par land` 抢过来接着落地（`rc=0`，不是干等超时），而 `--wait` 短于这个阈值时必须把「已等多久、对方持锁多久、多久后会被回收、重试即可」说全并且 `rc=1`、不留下自己的排队登记；`par gc` 顺手清掉过期的排队登记，`par status` 不回显已死的排队者。`par who` 不带路径时给用法，不再打印「无人认领：undefined」。倒数第二段量落地锁的作用域：两个各带 3 秒测试、改不同文件的 agent 并发落地必须都 `rc=0`、墙钟低于串行的 6 秒、主检出 0 污染，并且锁的等待不再 spawn `sleep` 进程（改成 `sleepSync` + 递增退避）。最后一段把读路径的代价钉住：三个 worktree 下 `par list` 的 git 子进程数必须 ≤12（旧版每行 8 次会到 24），同时核对行数没被优化掉、`+1/-0` 还在——负控把 `par.mjs` 换回 `HEAD` 那版，只有这一条会 FAIL。
 
 老 git 那一臂要两种结果都看到：shim 让 `merge-tree --write-tree` 报 `unknown option` 时 `land` rc=0（跳过预检、真合并照走），不报错；同一条 shim 下如果真实内容确实交叠，则 rc=4 且主检出已还原——这两种情况合起来才算"版本降级不误判"，只验一半会把"跳过预检"误当成"永远不冲突"。
 

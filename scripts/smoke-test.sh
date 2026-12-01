@@ -280,6 +280,33 @@ eq "锁代码里不再 spawn sleep 进程" "$(grep -c "execFileSync('sleep'" "$P
 _eq_poll=$(grep -c 'sleepSync(poll)' "$PAR" || true)
 eq "改成同步退避轮询" "${_eq_poll}" 1
 
+echo "### 读路径不随 worktree 数膨胀：每行只该问 git 两次"
+# 一遍 par list 的成本必须落在「每个 worktree 常数次」上，而不是每行重复问基线、
+# 重复列 worktree、ahead/behind 各跑一次 rev-list。用计数 shim 把子进程数当断言。
+_R4=$(mktemp -d /tmp/par-smoke-rp.XXXXXX)
+cd "$_R4" || exit 1
+git init -q -b main; git config user.email a@b.c; git config user.name t
+mkdir -p app && echo 'x=1' > app/rp.ts && git add -A && git commit -qm seed
+"$NODE" "$PAR" init >/dev/null 2>&1; git add -A && git commit -qm "par init"
+_RP_INIT=$(git rev-parse HEAD)
+for _i in 1 2; do
+  "$NODE" "$PAR" new "rp$_i" --from "$_RP_INIT" --as "rp-ag$_i" >/dev/null 2>&1
+  ( cd "$_R4/.agents/worktrees/rp$_i" && echo "// rp$_i" >> "app/rp$_i.ts" 2>/dev/null || echo "// rp$_i" > "app/rp$_i.ts"
+    git add -A && git commit -qm "rp$_i" >/dev/null 2>&1 )
+done
+_REAL_GIT=$(command -v git)
+_GC=$(mktemp -d)/bin; mkdir -p "$_GC"
+printf '#!/bin/sh\necho x >> %s/calls.log\nexec "%s" "$@"\n' "$_GC" "$_REAL_GIT" > "$_GC/git"
+chmod +x "$_GC/git"
+: > "$_GC/calls.log"
+_RP_OUT=$(PATH="$_GC:$PATH" "$NODE" "$PAR" list 2>&1)
+_RP_N=$(wc -l < "$_GC/calls.log" | tr -d ' ')
+# 3 个 worktree（含主检出）：旧版每行 8 次，这里给 2N+6 的上界，留一次常识余量。
+eq "每行只问 git 常数次" "$([ "$_RP_N" -le 12 ] && echo 收住 || echo 膨胀)" "收住"
+eq "行数没被优化掉" "$(printf '%s' "$_RP_OUT" | grep -c 'par/rp' || true)" 2
+eq "领先数还在" "$(printf '%s' "$_RP_OUT" | grep -c '+1/-0' || true)" 2
+cd "$R" || exit 1
+
 echo
 if [ "$_FAILED" -ne 0 ]; then
   echo "FAILED ${_FAILED} 项断言"

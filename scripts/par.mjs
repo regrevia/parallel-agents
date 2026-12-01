@@ -152,13 +152,25 @@ function cwdAgent() {
 }
 const whoami = () => arg('as') || process.env.PAR_AGENT || cwdAgent() || 'lead'
 
+// ahead/behind 本来是两次 rev-list，`--left-right --count A...B` 一次给两个数：
+// 左边是只在基线里的（behind），右边是只在 HEAD 里的（ahead）。
+function aheadBehind(dir, base) {
+  const out = (G(['rev-list', '--left-right', '--count', `${base}...HEAD`], dir, true) || '').trim()
+  const [behind, ahead] = out.split(/\s+/)
+  return { ahead: ahead ?? '?', behind: behind ?? '?' }
+}
+
+// 基线分支一个进程内不会改名，但 baseBranch() 每问一次要 spawn 2–4 个 git。
+// par list / par status 会按 worktree 逐个问 ahead/behind，N 个 worktree 就是 6N 次白跑。
+let BASE_CACHE = null
 function baseBranch() {
+  if (BASE_CACHE) return BASE_CACHE
   const remote = G(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], ROOT, true)
-  if (remote) return remote.replace(/^origin\//, '')
+  if (remote) return (BASE_CACHE = remote.replace(/^origin\//, ''))
   for (const name of ['main', 'master', 'trunk', 'develop']) {
-    if (G(['rev-parse', '--verify', '--quiet', name], ROOT, true)) return name
+    if (G(['rev-parse', '--verify', '--quiet', name], ROOT, true)) return (BASE_CACHE = name)
   }
-  return G(['rev-parse', '--abbrev-ref', 'HEAD'], ROOT)
+  return (BASE_CACHE = G(['rev-parse', '--abbrev-ref', 'HEAD'], ROOT))
 }
 
 function worktreeMap() {
@@ -436,14 +448,17 @@ function cmdList() {
   const claimList = claimEntries()
   const holding = readJson(path.join(LAND_LOCK, 'owner.json'), null)
   const queueOwners = new Set(waiters().map(w => w.owner))
+  const base = baseBranch()
   for (const wt of worktreeMap()) {
     const name = path.basename(wt.path) === path.basename(ROOT) ? '(main)' : path.basename(wt.path)
     const lease = leaseMap.get(name)
-    const dirty = (G(['status', '--porcelain'], wt.path, true) || '').split('\n').filter(Boolean).length
-    const ahead = G(['rev-list', '--count', `${baseBranch()}..HEAD`], wt.path, true) || '?'
-    const behind = G(['rev-list', '--count', `HEAD..${baseBranch()}`], wt.path, true) || '?'
+    // status 的 XY 里有 U/A/D 组合就是未合并：那些文件本来就躺在同一份输出里，
+    // 原来为了数冲突还要再跑一次 diff。
+    const lines = (G(['status', '--porcelain'], wt.path, true) || '').split('\n').filter(Boolean)
+    const dirty = lines.length
+    const { ahead, behind } = aheadBehind(wt.path, base)
     const claims = claimList.filter(c => c.owner === (lease?.agent ?? 'lead')).map(c => c.glob)
-    const conflicted = (G(['diff', '--name-only', '--diff-filter=U'], wt.path, true) || '').split('\n').filter(Boolean)
+    const conflicted = lines.filter(l => /^(DD|AU|UD|UA|DU|AA|UU)/.test(l))
     const agentName = lease?.agent ?? 'lead'
     const flight = holding?.owner === agentName ? ' 落地中' : queueOwners.has(agentName) ? ' 排队' : ''
     console.log(`${name.padEnd(18)} ${(wt.branch || '?').padEnd(26)} +${ahead}/-${behind} 脏${dirty}${conflicted.length ? ` 冲突${conflicted.length}` : ''}${lease ? `  ${lease.agent}${lease.task ? ` · ${lease.task}` : ''}` : ''}${flight}`)
@@ -786,8 +801,9 @@ function cmdConflicts() {
 }
 
 function cmdStatus() {
+  const wtList = worktreeMap()
   console.log(`仓库 ${ROOT}｜基线 ${baseBranch()}｜状态目录 ${path.relative(ROOT, STATE)}`)
-  console.log(`worktree ${worktreeMap().length}｜租约 ${leases().length}｜认领 ${claimEntries().length}｜落地锁 ${fs.existsSync(LAND_LOCK) ? '占用中' : '空闲'}`)
+  console.log(`worktree ${wtList.length}｜租约 ${leases().length}｜认领 ${claimEntries().length}｜落地锁 ${fs.existsSync(LAND_LOCK) ? '占用中' : '空闲'}`)
   const holding = readJson(path.join(LAND_LOCK, 'owner.json'), null)
   // 持锁的人卡住了不用猜：把「还要多久会被当成崩溃残留」直接写在同一行，
   // 这比加进度条有用——它决定你是继续等还是重试。
@@ -801,12 +817,12 @@ function cmdStatus() {
     if (!fs.existsSync(lease.dir)) console.log(`孤儿租约 ${lease.name}（目录已删，par gc 清理）`)
   }
   // 并行时最缺的一条：谁在哪、改什么、领先几个提交。撞不撞同一处交给 par who <path>。
-  const wts = new Map(worktreeMap().map(w => [path.basename(w.path), w]))
+  const wts = new Map(wtList.map(w => [path.basename(w.path), w]))
   for (const lease of all) {
     if (!lease.dir || !fs.existsSync(lease.dir)) continue
     const globs = claimEntries().filter(c => c.owner === lease.agent).map(c => c.glob)
     const wt = wts.get(lease.name)
-    const ahead = wt ? G(['rev-list', '--count', `${baseBranch()}..HEAD`], wt.path, true) || '?' : '?'
+    const ahead = wt ? aheadBehind(wt.path, baseBranch()).ahead : '?'
     console.log(`  ${lease.agent}${lease.task ? ` · ${lease.task}` : ''} → ${lease.name} +${ahead}｜${globs.length ? `认领 ${globs.join(', ')}` : '未认领路径（改到别人认领的路径时 guard 会核内容）'}`)
   }
   if (all.length > 1) console.log('写之前想知道会不会撞：par who <path>')
